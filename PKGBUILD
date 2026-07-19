@@ -11,13 +11,13 @@ depends=(
     'libxkbcommon'
     'wayland'
     'libinput'
-    'libseat'
+    'seatd'
     'mesa'
-    'xwayland'
+    'xorg-xwayland'
     'netcat'  # for canvaswm-msg
 )
 makedepends=('cargo' 'pkg-config')
-source=("$pkgname::git+$url.git")
+source=('git+https://github.com/Fanaperana/canvaswm.git')
 sha256sums=('SKIP')
 
 prepare() {

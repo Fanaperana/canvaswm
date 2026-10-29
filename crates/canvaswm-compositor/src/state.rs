@@ -1,8 +1,10 @@
 use std::{ffi::OsString, os::unix::net::UnixListener, sync::Arc, time::Instant};
 
 use smithay::{
+    backend::session::libseat::LibSeatSession,
     desktop::{PopupManager, Space, Window, WindowSurfaceType},
-    input::{Seat, SeatState},
+    input::{pointer::CursorImageStatus, Seat, SeatState},
+    output::Output,
     reexports::{
         calloop::{
             generic::Generic, EventLoop, Interest, LoopHandle, LoopSignal, Mode, PostAction,
@@ -97,6 +99,20 @@ pub struct CanvasWM {
     // -- XWayland --
     /// XWayland window manager instance.
     pub xwm: Option<smithay::xwayland::X11Wm>,
+
+    /// Minimap layout captured when a minimap drag started (kept fixed for
+    /// the drag so the mapping doesn't shift as the camera moves).
+    pub minimap_drag: Option<canvaswm_render::minimap::MinimapLayout>,
+
+    // -- Pointer cursor --
+    /// Cursor image requested by the focused client (drawn on DRM only).
+    pub cursor_status: CursorImageStatus,
+
+    // -- Backend hooks --
+    /// libseat session (DRM backend only) — used for VT switching.
+    pub session: Option<LibSeatSession>,
+    /// Time of the last [`CanvasWM::tick_frame`] call.
+    pub last_tick: Instant,
 
     // -- Gesture tracking --
     /// Accumulated pinch scale since gesture began (reset to 1.0 on GesturePinchBegin).
@@ -200,6 +216,10 @@ impl CanvasWM {
             state_file_last_write: start_time,
             ipc_listener,
             xwm: None,
+            minimap_drag: None,
+            cursor_status: CursorImageStatus::default_named(),
+            session: None,
+            last_tick: start_time,
             gesture_pinch_last_scale: 1.0,
             gesture_swipe_fingers: 0,
             compositor_state,
@@ -251,6 +271,53 @@ impl CanvasWM {
             .unwrap();
 
         socket_name
+    }
+
+    /// Advance per-frame logic: camera animation, momentum, edge pan, IPC.
+    ///
+    /// Backends call this once before composing each frame.
+    pub fn tick_frame(&mut self) {
+        let now = Instant::now();
+        let dt = now - self.last_tick;
+        self.last_tick = now;
+
+        self.viewport.tick_animations(dt);
+        if let Some((dx, dy)) = self.pan_momentum.tick(dt) {
+            self.viewport.pan(dx, dy);
+        }
+        self.apply_edge_pan();
+        self.write_state_file();
+
+        if let Some(listener) = self.ipc_listener.take() {
+            crate::ipc::poll_and_handle(&listener, self);
+            self.ipc_listener = Some(listener);
+        }
+    }
+
+    /// Housekeeping after a frame was submitted for `output`: frame
+    /// callbacks, space refresh, popup cleanup and flushing clients.
+    pub fn post_frame(&mut self, output: &Output) {
+        let time = self.start_time.elapsed();
+        let throttle = Some(std::time::Duration::ZERO);
+        for window in self.space.elements() {
+            window.send_frame(output, time, throttle, |_, _| Some(output.clone()));
+        }
+        for layer in smithay::desktop::layer_map_for_output(output).layers() {
+            layer.send_frame(output, time, throttle, |_, _| Some(output.clone()));
+        }
+        if let CursorImageStatus::Surface(ref surface) = self.cursor_status {
+            smithay::desktop::utils::send_frames_surface_tree(
+                surface,
+                output,
+                time,
+                throttle,
+                |_, _| Some(output.clone()),
+            );
+        }
+
+        self.space.refresh();
+        self.popups.cleanup();
+        let _ = self.display_handle.flush_clients();
     }
 
     /// Find the surface under a position in **canvas** coordinates.

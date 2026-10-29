@@ -61,8 +61,8 @@ pub struct PanelConfig {
 impl Default for PanelConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
-            position: "top".into(),
+            enabled: true,
+            position: "left".into(),
             height: 32,
             background_color: [0.08, 0.08, 0.12, 0.85],
         }
@@ -294,7 +294,7 @@ impl Default for ZoomConfig {
         Self {
             step: 1.1,
             fit_padding: 100.0,
-            max_zoom: 1.0,
+            max_zoom: 2.5,
             snap_threshold: 0.05,
         }
     }
@@ -315,9 +315,9 @@ impl Default for EffectsConfig {
             blur_radius: 0,
             blur_strength: 1.1,
             shadows: true,
-            shadow_radius: 14.0,
+            shadow_radius: 22.0,
             corner_rounding: true,
-            corner_radius: 5.0,
+            corner_radius: 10.0,
         }
     }
 }
@@ -332,8 +332,8 @@ impl Default for BackgroundConfig {
             image_mode: "fill".into(),
             color: [0.090, 0.090, 0.060, 1.0], // darker canvas base
             grid_spacing: 60.0,
-            dot_size: 1.0,
-            dot_color: [0.3, 0.3, 0.4, 0.4],
+            dot_size: 1.5,
+            dot_color: [0.36, 0.36, 0.46, 0.55],
         }
     }
 }
@@ -341,12 +341,12 @@ impl Default for BackgroundConfig {
 impl Default for DecorationConfig {
     fn default() -> Self {
         Self {
-            mode: "client".into(),
-            title_bar_height: 25,
+            mode: "server".into(),
+            title_bar_height: 0,
             title_bar_color: [0.18, 0.18, 0.25, 1.0],
-            focused_color: [0.55, 0.55, 0.85, 1.0],
-            unfocused_color: [0.3, 0.3, 0.4, 0.6],
-            border_width: 2,
+            focused_color: [0.55, 0.62, 1.0, 0.95],
+            unfocused_color: [1.0, 1.0, 1.0, 0.10],
+            border_width: 1,
         }
     }
 }
@@ -418,6 +418,16 @@ impl Config {
     /// Load config from the first found config file.
     /// Falls back to defaults if no config file exists.
     pub fn load() -> Self {
+        // An explicit path wins (handy for VMs / testing).
+        if let Some(path) = std::env::var_os("CANVASWM_CONFIG").map(PathBuf::from) {
+            match Self::load_from(&path) {
+                Ok(config) => {
+                    tracing::info!("Loaded config from {} (CANVASWM_CONFIG)", path.display());
+                    return config;
+                }
+                Err(e) => tracing::error!("CANVASWM_CONFIG: {e}"),
+            }
+        }
         for path in config_paths() {
             if path.exists() {
                 match Self::load_from(&path) {

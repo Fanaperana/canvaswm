@@ -1,0 +1,13 @@
+# CanvasWM demo config for the test VM (staged as share/config.toml).
+# run-in-guest.sh points CANVASWM_CONFIG here and passes --no-spawn.
+
+# A few windows so the canvas, dock and minimap have something to show.
+# Different app ids give different dock tiles (letter + colour).
+autostart = [
+    "foot --app-id=terminal --window-size-pixels=720x460",
+    "sleep 0.7 && foot --app-id=htop --window-size-pixels=640x420 htop",
+    "sleep 1.4 && foot --app-id=notes --window-size-pixels=520x360 sh -c 'echo Welcome to CanvasWM; echo; echo Drag empty canvas to pan, Alt+scroll to zoom,; echo click the dock or minimap to jump around.; exec bash'",
+]
+
+[panel]
+enabled = true

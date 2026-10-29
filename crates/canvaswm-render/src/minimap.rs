@@ -1,49 +1,34 @@
+//! Minimap overlay (bottom-right): every window plus the current viewport,
+//! scaled to fit. Clicking or dragging on it moves the camera.
+//!
+//! [`layout`] is shared with input handling so a click maps back to the
+//! exact canvas point that is drawn there.
+
 use canvaswm_canvas::Viewport;
-use smithay::{
-    backend::renderer::{
-        element::{solid::SolidColorRenderElement, Id, Kind},
-        gles::element::PixelShaderElement,
-    },
-    utils::{Logical, Physical, Point, Rectangle, Size},
+use smithay::utils::{Logical, Point, Rectangle, Size};
+
+use crate::{
+    decorations::{rounded_rect, DecorationShaders, RectStyle},
+    element::CanvasRenderElement,
+    stable_key,
 };
 
-use crate::decorations::DecorationShaders;
-use crate::element::CanvasRenderElement;
-
-// ---------------------------------------------------------------------------
-// Layout constants (public so the compositor doesn't duplicate them)
-// ---------------------------------------------------------------------------
-
-/// Width of the minimap panel in screen pixels.
-pub const WIDTH: i32 = 200;
-/// Height of the minimap panel in screen pixels.
-pub const HEIGHT: i32 = 140;
-/// Distance from screen edge in screen pixels.
+pub const WIDTH: i32 = 220;
+pub const HEIGHT: i32 = 150;
 pub const MARGIN: i32 = 16;
-/// Corner radius for the minimap background.
-pub const CORNER_RADIUS: f32 = 4.0;
+/// Canvas-space padding around everything shown.
+const BBOX_PADDING: f64 = 200.0;
+/// Inner padding of the minimap panel.
+const INSET: f64 = 10.0;
+const MIN_RECT_PX: i32 = 3;
 
-// ---------------------------------------------------------------------------
-// Internal styling constants
-// ---------------------------------------------------------------------------
+const BG: [f32; 4] = [0.08, 0.08, 0.11, 0.88];
+const BG_STROKE: [f32; 4] = [1.0, 1.0, 1.0, 0.08];
+const WINDOW: [f32; 4] = [0.42, 0.44, 0.56, 0.85];
+const WINDOW_FOCUSED: [f32; 4] = [0.55, 0.62, 1.0, 0.95];
+const VIEWPORT: [f32; 4] = [1.0, 1.0, 1.0, 0.55];
 
-/// Canvas-space padding around the combined window + viewport bounding box.
-const BBOX_PADDING: f64 = 100.0;
-/// Inset from minimap edges for content placement.
-const CONTENT_INSET: i32 = 2;
-/// Minimum rendered size for a window rectangle on the minimap.
-const MIN_RECT_PX: i32 = 2;
-
-const BG_COLOR: [f32; 4] = [0.05, 0.05, 0.05, 0.75];
-const WINDOW_COLOR: [f32; 4] = [0.4, 0.4, 0.55, 0.8];
-const FOCUSED_COLOR: [f32; 4] = [0.5, 0.6, 0.9, 0.9];
-const VIEWPORT_COLOR: [f32; 4] = [1.0, 1.0, 1.0, 0.35];
-const VIEWPORT_BORDER: i32 = 1;
-
-/// Element alpha for the shader clip element.
-const ELEMENT_ALPHA: f32 = 1.0;
-
-/// A window rect in canvas coordinates for minimap rendering.
+/// A window rect in canvas coordinates.
 pub struct MinimapWindow {
     pub x: f64,
     pub y: f64,
@@ -52,199 +37,142 @@ pub struct MinimapWindow {
     pub focused: bool,
 }
 
-/// Generate minimap overlay elements at the bottom-left of the screen.
-///
-/// Returns solid color elements representing the minimap background,
-/// window rectangles, and the current viewport indicator.
-pub fn minimap_elements(
-    viewport: &Viewport,
-    screen_size: (i32, i32),
-    windows: &[MinimapWindow],
-) -> Vec<SolidColorRenderElement> {
-    if windows.is_empty() {
-        return Vec::new();
+/// Placement of the minimap and its canvas↔screen mapping.
+#[derive(Debug, Clone, Copy)]
+pub struct MinimapLayout {
+    pub rect: Rectangle<i32, Logical>,
+    origin_x: f64,
+    origin_y: f64,
+    min_x: f64,
+    min_y: f64,
+    scale: f64,
+}
+
+impl MinimapLayout {
+    pub fn to_screen(&self, cx: f64, cy: f64) -> (f64, f64) {
+        (
+            self.origin_x + (cx - self.min_x) * self.scale,
+            self.origin_y + (cy - self.min_y) * self.scale,
+        )
     }
 
-    // Compute bounding box of all windows
-    let mut min_x = f64::MAX;
-    let mut min_y = f64::MAX;
-    let mut max_x = f64::MIN;
-    let mut max_y = f64::MIN;
+    pub fn to_canvas(&self, sx: f64, sy: f64) -> (f64, f64) {
+        (
+            (sx - self.origin_x) / self.scale + self.min_x,
+            (sy - self.origin_y) / self.scale + self.min_y,
+        )
+    }
+
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        let r = self.rect;
+        x >= r.loc.x as f64
+            && y >= r.loc.y as f64
+            && x < (r.loc.x + r.size.w) as f64
+            && y < (r.loc.y + r.size.h) as f64
+    }
+}
+
+/// Compute the minimap layout; `None` when there are no windows.
+pub fn layout(
+    viewport: &Viewport,
+    screen: (i32, i32),
+    windows: &[MinimapWindow],
+) -> Option<MinimapLayout> {
+    if windows.is_empty() {
+        return None;
+    }
+    let (cam_x, cam_y, vis_w, vis_h) = viewport.visible_rect();
+    let (mut min_x, mut min_y) = (cam_x, cam_y);
+    let (mut max_x, mut max_y) = (cam_x + vis_w, cam_y + vis_h);
     for w in windows {
         min_x = min_x.min(w.x);
         min_y = min_y.min(w.y);
         max_x = max_x.max(w.x + w.w);
         max_y = max_y.max(w.y + w.h);
     }
-
-    // Also include the current viewport visible area in the bounding box
-    let (cam_x, cam_y, vis_w, vis_h) = viewport.visible_rect();
-    min_x = min_x.min(cam_x);
-    min_y = min_y.min(cam_y);
-    max_x = max_x.max(cam_x + vis_w);
-    max_y = max_y.max(cam_y + vis_h);
-
-    // Add padding around the combined bbox
     min_x -= BBOX_PADDING;
     min_y -= BBOX_PADDING;
     max_x += BBOX_PADDING;
     max_y += BBOX_PADDING;
 
-    let canvas_w = max_x - min_x;
-    let canvas_h = max_y - min_y;
-    if canvas_w <= 0.0 || canvas_h <= 0.0 {
-        return Vec::new();
+    let inner_w = WIDTH as f64 - INSET * 2.0;
+    let inner_h = HEIGHT as f64 - INSET * 2.0;
+    let scale = (inner_w / (max_x - min_x)).min(inner_h / (max_y - min_y));
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
     }
 
-    // Scale factor to fit canvas bbox into minimap area
-    let scale_x = (WIDTH - CONTENT_INSET * 2) as f64 / canvas_w;
-    let scale_y = (HEIGHT - CONTENT_INSET * 2) as f64 / canvas_h;
-    let scale = scale_x.min(scale_y);
-
-    // Minimap origin on screen (bottom-left)
-    let mm_x = MARGIN;
-    let mm_y = screen_size.1 - HEIGHT - MARGIN;
-
-    let mut elements = Vec::with_capacity(windows.len() + 4);
-
-    // Background
-    elements.push(SolidColorRenderElement::new(
-        Id::new(),
-        Rectangle::new(
-            Point::<i32, Physical>::from((mm_x, mm_y)),
-            Size::from((WIDTH, HEIGHT)),
-        ),
-        0usize,
-        BG_COLOR,
-        Kind::Unspecified,
-    ));
-
-    // Helper: convert canvas coords to minimap screen coords
-    let to_mm = |cx: f64, cy: f64| -> (i32, i32) {
-        let lx = ((cx - min_x) * scale) as i32 + mm_x + CONTENT_INSET;
-        let ly = ((cy - min_y) * scale) as i32 + mm_y + CONTENT_INSET;
-        (lx, ly)
-    };
-
-    // Window rectangles
-    for w in windows {
-        let (wx, wy) = to_mm(w.x, w.y);
-        let ww = ((w.w * scale) as i32).max(MIN_RECT_PX);
-        let wh = ((w.h * scale) as i32).max(MIN_RECT_PX);
-
-        // Clamp to minimap bounds
-        let clamped_x = wx.max(mm_x);
-        let clamped_y = wy.max(mm_y);
-        let clamped_w = ww.min(mm_x + WIDTH - clamped_x);
-        let clamped_h = wh.min(mm_y + HEIGHT - clamped_y);
-        if clamped_w <= 0 || clamped_h <= 0 {
-            continue;
-        }
-
-        let color = if w.focused {
-            FOCUSED_COLOR
-        } else {
-            WINDOW_COLOR
-        };
-
-        elements.push(SolidColorRenderElement::new(
-            Id::new(),
-            Rectangle::new(
-                Point::<i32, Physical>::from((clamped_x, clamped_y)),
-                Size::from((clamped_w, clamped_h)),
-            ),
-            0usize,
-            color,
-            Kind::Unspecified,
-        ));
-    }
-
-    // Viewport indicator (the visible area on canvas)
-    let (vx, vy) = to_mm(cam_x, cam_y);
-    let vw = ((vis_w * scale) as i32).max(MIN_RECT_PX);
-    let vh = ((vis_h * scale) as i32).max(MIN_RECT_PX);
-
-    // Clamp viewport rect to minimap bounds
-    let vx = vx.max(mm_x);
-    let vy = vy.max(mm_y);
-    let vw = vw.min(mm_x + WIDTH - vx);
-    let vh = vh.min(mm_y + HEIGHT - vy);
-
-    if vw > 0 && vh > 0 {
-        let b = VIEWPORT_BORDER;
-        // Top edge
-        elements.push(SolidColorRenderElement::new(
-            Id::new(),
-            Rectangle::new(Point::<i32, Physical>::from((vx, vy)), Size::from((vw, b))),
-            0usize,
-            VIEWPORT_COLOR,
-            Kind::Unspecified,
-        ));
-        // Bottom edge
-        elements.push(SolidColorRenderElement::new(
-            Id::new(),
-            Rectangle::new(
-                Point::<i32, Physical>::from((vx, vy + vh - b)),
-                Size::from((vw, b)),
-            ),
-            0usize,
-            VIEWPORT_COLOR,
-            Kind::Unspecified,
-        ));
-        // Left edge
-        elements.push(SolidColorRenderElement::new(
-            Id::new(),
-            Rectangle::new(
-                Point::<i32, Physical>::from((vx, vy + b)),
-                Size::from((b, vh - b * 2)),
-            ),
-            0usize,
-            VIEWPORT_COLOR,
-            Kind::Unspecified,
-        ));
-        // Right edge
-        elements.push(SolidColorRenderElement::new(
-            Id::new(),
-            Rectangle::new(
-                Point::<i32, Physical>::from((vx + vw - b, vy + b)),
-                Size::from((b, vh - b * 2)),
-            ),
-            0usize,
-            VIEWPORT_COLOR,
-            Kind::Unspecified,
-        ));
-    }
-
-    elements
+    let rect = Rectangle::new(
+        Point::from((screen.0 - WIDTH - MARGIN, screen.1 - HEIGHT - MARGIN)),
+        Size::from((WIDTH, HEIGHT)),
+    );
+    // Centre the content inside the panel.
+    let origin_x = rect.loc.x as f64 + INSET + (inner_w - (max_x - min_x) * scale) / 2.0;
+    let origin_y = rect.loc.y as f64 + INSET + (inner_h - (max_y - min_y) * scale) / 2.0;
+    Some(MinimapLayout {
+        rect,
+        origin_x,
+        origin_y,
+        min_x,
+        min_y,
+        scale,
+    })
 }
 
-/// Generate the corner-clip overlay for the minimap background.
-///
-/// Returns a single shader element that rounds the minimap's corners,
-/// or `None` if decoration shaders are unavailable.
-pub fn minimap_clip_element(
+/// Minimap elements, front-to-back.
+pub fn minimap_elements(
     shaders: &DecorationShaders,
-    screen_size: (i32, i32),
-    bg_color: [f32; 4],
-) -> Option<CanvasRenderElement> {
-    let mm_x = MARGIN;
-    let mm_y = screen_size.1 - HEIGHT - MARGIN;
+    viewport: &Viewport,
+    layout: &MinimapLayout,
+    windows: &[MinimapWindow],
+) -> Vec<CanvasRenderElement> {
+    let mut out = Vec::with_capacity(windows.len() + 2);
+    let rect_of = |x: f64, y: f64, w: f64, h: f64| -> Rectangle<i32, Logical> {
+        let (sx, sy) = layout.to_screen(x, y);
+        let sw = ((w * layout.scale).round() as i32).max(MIN_RECT_PX);
+        let sh = ((h * layout.scale).round() as i32).max(MIN_RECT_PX);
+        Rectangle::new(Point::from((sx.round() as i32, sy.round() as i32)), Size::from((sw, sh)))
+    };
 
-    let area = Rectangle::new(
-        Point::<i32, Logical>::from((mm_x, mm_y)),
-        Size::<i32, Logical>::from((WIDTH, HEIGHT)),
-    );
-    let uniforms = DecorationShaders::corner_clip_uniforms(
-        CORNER_RADIUS,
-        (WIDTH as f32, HEIGHT as f32),
-        bg_color,
-    );
-    Some(CanvasRenderElement::Shader(PixelShaderElement::new(
-        shaders.corner_clip.clone(),
-        area,
-        None,
-        ELEMENT_ALPHA,
-        uniforms,
-        Kind::Unspecified,
-    )))
+    // Viewport indicator (outline only) on top.
+    let (cam_x, cam_y, vis_w, vis_h) = viewport.visible_rect();
+    out.push(rounded_rect(
+        shaders,
+        stable_key!(),
+        rect_of(cam_x, cam_y, vis_w, vis_h),
+        RectStyle {
+            radius: 3.0,
+            fill: [0.0; 4],
+            stroke: VIEWPORT,
+            stroke_width: 1.5,
+        },
+    ));
+
+    // Windows, topmost first.
+    for (i, w) in windows.iter().enumerate().rev() {
+        out.push(rounded_rect(
+            shaders,
+            stable_key!(i),
+            rect_of(w.x, w.y, w.w, w.h),
+            RectStyle {
+                radius: 2.0,
+                fill: if w.focused { WINDOW_FOCUSED } else { WINDOW },
+                stroke: [0.0; 4],
+                stroke_width: 0.0,
+            },
+        ));
+    }
+
+    out.push(rounded_rect(
+        shaders,
+        stable_key!(),
+        layout.rect,
+        RectStyle {
+            radius: 12.0,
+            fill: BG,
+            stroke: BG_STROKE,
+            stroke_width: 1.0,
+        },
+    ));
+    out
 }

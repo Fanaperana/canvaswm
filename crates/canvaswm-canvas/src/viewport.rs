@@ -14,7 +14,9 @@ use std::time::Duration;
 /// Hard minimum zoom level — prevents division by zero.
 pub const MIN_ZOOM_FLOOR: f64 = 0.001;
 /// Default maximum zoom level.
-pub const MAX_ZOOM: f64 = 1.0;
+pub const MAX_ZOOM: f64 = 2.5;
+/// Smallest zoom reachable by interactive zooming (10%).
+pub const MIN_ZOOM: f64 = 0.1;
 
 #[derive(Debug, Clone)]
 pub struct Viewport {
@@ -79,7 +81,7 @@ impl Viewport {
     /// Zoom around a point in screen coordinates (cursor-anchored zoom).
     /// The canvas point under (`screen_x`, `screen_y`) stays fixed after zoom.
     pub fn zoom_at(&mut self, screen_x: f64, screen_y: f64, factor: f64) {
-        let new_zoom = (self.zoom * factor).clamp(MIN_ZOOM_FLOOR, self.max_zoom);
+        let new_zoom = (self.zoom * factor).clamp(MIN_ZOOM, self.max_zoom);
 
         // Canvas point under cursor before zoom
         let canvas_x = self.camera_x + screen_x / self.zoom;

@@ -9,7 +9,7 @@
 use smithay::{
     backend::renderer::{
         element::{memory::MemoryRenderBuffer, Kind},
-        gles::{element::PixelShaderElement, GlesPixelProgram, GlesRenderer},
+        gles::{GlesPixelProgram, GlesRenderer},
     },
     utils::{Logical, Point, Rectangle, Size, Transform},
 };
@@ -115,14 +115,7 @@ impl Background {
                     (screen_size.0 as f32, screen_size.1 as f32),
                 );
                 let area = Rectangle::from_size(Size::<i32, Logical>::from(screen_size));
-                let element = PixelShaderElement::new(
-                    prog.clone(),
-                    area,
-                    None,
-                    ELEMENT_ALPHA,
-                    uniforms,
-                    Kind::Unspecified,
-                );
+                let element = crate::stable::shader(crate::stable_key!(), &prog, area, ELEMENT_ALPHA, uniforms, Kind::Unspecified);
                 vec![CanvasRenderElement::Shader(element)]
             }
             Self::Image(buf) => {

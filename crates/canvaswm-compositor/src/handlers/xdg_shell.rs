@@ -1,7 +1,7 @@
 use smithay::{
     delegate_xdg_shell,
     desktop::{
-        find_popup_root_surface, get_popup_toplevel_coords, PopupKind, PopupManager, Space, Window,
+        find_popup_root_surface, get_popup_toplevel_coords, PopupKind, Window,
     },
     input::{
         pointer::{Focus, GrabStartData as PointerGrabStartData},
@@ -35,55 +35,23 @@ impl XdgShellHandler for CanvasWM {
     }
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
+        tracing::debug!("new toplevel");
         let window = Window::new_wayland_window(surface);
-        // Place new windows at the center of the current viewport (in canvas space)
-        let center_sx = self.viewport.width / 2.0;
-        let center_sy = self.viewport.height / 2.0;
-        let (cx, cy) = self.viewport.screen_to_canvas(center_sx, center_sy);
-
-        // Collect existing window rects (use bounding box for CSD-aware collision)
-        let existing: Vec<(f64, f64, f64, f64)> = self
-            .space
-            .elements()
-            .filter_map(|w| {
-                let loc = self.space.element_location(w)?;
-                let geo = w.geometry();
-                let bbox = w.bbox();
-                // Use the larger of geometry vs bbox to account for CSD frames
-                let ew = (geo.size.w.max(bbox.size.w)) as f64;
-                let eh = (geo.size.h.max(bbox.size.h)) as f64;
-                Some((loc.x as f64, loc.y as f64, ew, eh))
-            })
-            .collect();
-
-        let gap = if self.config.snap.enabled {
-            self.config.snap.gap
-        } else {
-            20.0
-        };
-        let (nx, ny) = canvaswm_canvas::find_free_position(cx, cy, 0.0, 0.0, &existing, gap);
+        // Real placement happens on the first buffer commit, once the size is
+        // known (see `place_new_window`); until then park it at the centre.
+        let (cx, cy) = self
+            .viewport
+            .screen_to_canvas(self.viewport.width / 2.0, self.viewport.height / 2.0);
+        window
+            .user_data()
+            .insert_if_missing(|| NeedsPlacement(std::cell::Cell::new(true)));
         self.space
-            .map_element(window.clone(), (nx as i32, ny as i32), false);
+            .map_element(window.clone(), (cx as i32, cy as i32), false);
 
-        // Focus the new window and smoothly animate the viewport to it
-        let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+        // Keyboard focus is given in `handle_commit` right after the initial
+        // configure: entering an unconfigured surface crashes some clients.
         self.space.raise_element(&window, true);
-        if let Some(toplevel) = window.toplevel() {
-            self.seat.get_keyboard().unwrap().set_focus(
-                self,
-                Some(toplevel.wl_surface().clone()),
-                serial,
-            );
-        }
         self.update_focus_history(&window);
-
-        // Estimate center of the new window for animation (use default size since
-        // the client hasn't committed geometry yet)
-        let est_w = 600.0_f64;
-        let est_h = 400.0_f64;
-        let win_cx = nx + est_w / 2.0;
-        let win_cy = ny + est_h / 2.0;
-        self.viewport.animate_to(win_cx, win_cy);
     }
 
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
@@ -209,12 +177,13 @@ fn check_grab(
 }
 
 /// Handle XDG surface commits
-pub fn handle_commit(popups: &mut PopupManager, space: &Space<Window>, surface: &WlSurface) {
-    if let Some(window) = space
+pub fn handle_commit(state: &mut CanvasWM, surface: &WlSurface) {
+    let window = state
+        .space
         .elements()
         .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
-        .cloned()
-    {
+        .cloned();
+    if let Some(window) = window {
         let initial_configure_sent = with_states(surface, |states| {
             states
                 .data_map
@@ -225,10 +194,18 @@ pub fn handle_commit(popups: &mut PopupManager, space: &Space<Window>, surface: 
         if !initial_configure_sent {
             if let Some(toplevel) = window.toplevel() {
                 toplevel.send_configure();
+                // Focus the new window now that it knows its state.
+                if state.focus_history.first() == Some(&window) {
+                    if let Some(keyboard) = state.seat.get_keyboard() {
+                        let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+                        keyboard.set_focus(state, Some(surface.clone()), serial);
+                    }
+                }
             }
         }
     }
 
+    let popups = &mut state.popups;
     popups.commit(surface);
     if let Some(popup) = popups.find_popup(surface) {
         match popup {
@@ -242,7 +219,51 @@ pub fn handle_commit(popups: &mut PopupManager, space: &Space<Window>, surface: 
     }
 }
 
+/// Marker: the window still needs its initial placement on the canvas.
+pub struct NeedsPlacement(pub std::cell::Cell<bool>);
+
 impl CanvasWM {
+    /// Place a new window next to the existing ones, near the viewport
+    /// centre, once its real size is known; then fly the camera to it.
+    pub fn place_new_window(&mut self, window: &Window) {
+        let Some(flag) = window.user_data().get::<NeedsPlacement>() else {
+            return;
+        };
+        let size = window.geometry().size;
+        if !flag.0.get() || size.w <= 0 || size.h <= 0 {
+            return;
+        }
+        flag.0.set(false);
+
+        let (cx, cy) = self
+            .viewport
+            .screen_to_canvas(self.viewport.width / 2.0, self.viewport.height / 2.0);
+        let existing: Vec<(f64, f64, f64, f64)> = self
+            .space
+            .elements()
+            .filter(|w| *w != window)
+            .filter_map(|w| {
+                let loc = self.space.element_location(w)?;
+                let s = w.geometry().size;
+                Some((loc.x as f64, loc.y as f64, s.w as f64, s.h as f64))
+            })
+            .collect();
+        // Leave room for borders and shadows between windows.
+        let gap = self.config.snap.gap.max(24.0);
+        let (nx, ny) = canvaswm_canvas::find_free_position(
+            cx,
+            cy,
+            size.w as f64,
+            size.h as f64,
+            &existing,
+            gap,
+        );
+        self.space
+            .map_element(window.clone(), (nx.round() as i32, ny.round() as i32), true);
+        self.viewport
+            .animate_to(nx + size.w as f64 / 2.0, ny + size.h as f64 / 2.0);
+    }
+
     fn unconstrain_popup(&self, popup: &PopupSurface) {
         let Ok(root) = find_popup_root_surface(&PopupKind::Xdg(popup.clone())) else {
             return;

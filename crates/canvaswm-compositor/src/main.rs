@@ -1,12 +1,14 @@
 #![allow(irrefutable_let_patterns)]
 
-mod drm;
+mod backend;
+mod cursor;
 mod grabs;
 mod handlers;
 mod input;
 mod ipc;
+mod render;
 mod state;
-mod winit;
+mod ui;
 
 use smithay::reexports::{calloop::EventLoop, wayland_server::Display};
 pub use state::CanvasWM;
@@ -33,14 +35,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let display: Display<CanvasWM> = Display::new()?;
     let mut state = CanvasWM::new(&mut event_loop, display);
 
-    // Select backend: --backend=drm for native, default is winit
-    let use_drm = args.iter().any(|a| a == "--backend=drm" || a == "--drm");
-
-    if use_drm {
-        let _drm_data = crate::drm::init_drm(&mut event_loop, &mut state)?;
-        tracing::info!("DRM/KMS backend initialized");
-    } else {
-        crate::winit::init_winit(&mut event_loop, &mut state)?;
+    let kind = backend::Kind::select(&args);
+    tracing::info!("starting {kind:?} backend");
+    match kind {
+        backend::Kind::Udev => backend::udev::init(&mut event_loop, &mut state)?,
+        backend::Kind::Winit => backend::winit::init(&mut event_loop, &mut state)?,
     }
 
     // Start XWayland for X11 application compatibility.
@@ -109,10 +108,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Spawn a default client if requested via CLI (or auto-spawn terminal)
     spawn_client();
 
-    event_loop.run(None, &mut state, move |_| {
-        // CanvasWM is running
+    event_loop.run(None, &mut state, |state| {
+        // Deliver replies to clients promptly, not just after a render.
+        let _ = state.display_handle.flush_clients();
     })?;
 
+    crate::ipc::cleanup();
     Ok(())
 }
 
@@ -125,15 +126,22 @@ fn init_logging() {
 }
 
 fn spawn_client() {
-    let mut args = std::env::args().skip(1);
-    let flag = args.next();
-    let arg = args.next();
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--no-spawn") {
+        return;
+    }
+    let command = args
+        .iter()
+        .position(|a| a == "-c" || a == "--command")
+        .and_then(|i| args.get(i + 1));
 
-    match (flag.as_deref(), arg) {
-        (Some("-c") | Some("--command"), Some(command)) => {
-            std::process::Command::new(command).spawn().ok();
+    match command {
+        Some(command) => {
+            if let Err(e) = std::process::Command::new("sh").arg("-c").arg(command).spawn() {
+                tracing::warn!("failed to spawn '{command}': {e}");
+            }
         }
-        _ => {
+        None => {
             for term in &["alacritty", "foot", "kitty"] {
                 if std::process::Command::new(term).spawn().is_ok() {
                     return;

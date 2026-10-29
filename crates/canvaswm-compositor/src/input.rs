@@ -2,10 +2,10 @@ use std::time::Instant;
 
 use smithay::{
     backend::input::{
-        Axis, AxisSource, ButtonState, Event, GestureBeginEvent, GesturePinchBeginEvent,
+        Axis, AxisSource, ButtonState, Event, GesturePinchBeginEvent,
         GesturePinchUpdateEvent, GestureSwipeBeginEvent, GestureSwipeEndEvent,
         GestureSwipeUpdateEvent, InputBackend, InputEvent, KeyState, KeyboardKeyEvent,
-        PointerAxisEvent, PointerButtonEvent, PointerMotionAbsoluteEvent,
+        AbsolutePositionEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
     },
     input::{
         keyboard::{keysyms, FilterResult},
@@ -34,7 +34,18 @@ impl CanvasWM {
                 self.handle_keyboard(event);
             }
             InputEvent::PointerMotionAbsolute { event, .. } => {
-                self.handle_pointer_motion(event);
+                // Tablets / VM pointers report positions normalised to the output.
+                let size = self.viewport_size();
+                let pos = event.position_transformed(size);
+                self.handle_pointer_moved(pos, Event::time_msec(&event));
+            }
+            InputEvent::PointerMotion { event, .. } => {
+                // Mice report deltas; accumulate and clamp to the screen.
+                let size = self.viewport_size();
+                let mut pos = self.cursor_pos + event.delta();
+                pos.x = pos.x.clamp(0.0, (size.w - 1).max(0) as f64);
+                pos.y = pos.y.clamp(0.0, (size.h - 1).max(0) as f64);
+                self.handle_pointer_moved(pos, Event::time_msec(&event));
             }
             InputEvent::PointerButton { event, .. } => {
                 self.handle_pointer_button(event);
@@ -84,6 +95,13 @@ impl CanvasWM {
                 let sym = keysym.modified_sym().raw();
 
                 if state == KeyState::Pressed {
+                    // Ctrl+Alt+F<n> produces XF86Switch_VT_<n> keysyms.
+                    if (keysyms::KEY_XF86Switch_VT_1..=keysyms::KEY_XF86Switch_VT_12).contains(&sym)
+                    {
+                        let vt = (sym - keysyms::KEY_XF86Switch_VT_1 + 1) as i32;
+                        return FilterResult::Intercept(Action::ChangeVt(vt));
+                    }
+
                     // Alt-Tab cycling
                     if modifiers.alt && sym == keysyms::KEY_Tab {
                         if modifiers.shift {
@@ -338,6 +356,14 @@ impl CanvasWM {
                     tracing::warn!("Failed to spawn locker '{}': {}", locker, e);
                 }
             }
+            Action::ChangeVt(vt) => {
+                use smithay::backend::session::Session;
+                if let Some(session) = self.session.as_mut() {
+                    if let Err(e) = session.change_vt(vt) {
+                        tracing::warn!("VT switch to {vt} failed: {e}");
+                    }
+                }
+            }
             Action::SendToOutput(_dir) => {
                 // Multi-output: move focused window to adjacent output.
                 // Requires multi-output support (REQ-06); no-op until then.
@@ -404,28 +430,56 @@ impl CanvasWM {
         }
     }
 
-    fn handle_pointer_motion<I: InputBackend>(
-        &mut self,
-        event: impl PointerMotionAbsoluteEvent<I>,
-    ) {
-        let Some(output) = self.space.outputs().next() else {
-            return;
-        };
-        let Some(output_geo) = self.space.output_geometry(output) else {
-            return;
-        };
+    /// Surface under the pointer, checking screen-fixed layer surfaces above
+    /// and below the canvas. The returned origin is in canvas coordinates
+    /// (the pointer location space), so layer surfaces get unscaled local
+    /// coordinates even when the canvas is zoomed.
+    fn pointer_target(
+        &self,
+        screen: Point<f64, Logical>,
+        canvas: Point<f64, Logical>,
+    ) -> Option<(WlSurface, Point<f64, Logical>)> {
+        use smithay::wayland::shell::wlr_layer::Layer;
+        if self.over_ui(screen.x, screen.y) {
+            return None;
+        }
+        let to_canvas =
+            |(s, origin, _): (WlSurface, Point<f64, Logical>, _)| (s, canvas - (screen - origin));
+        self.layer_surface_under(screen, &[Layer::Overlay, Layer::Top])
+            .map(to_canvas)
+            .or_else(|| self.surface_under(canvas))
+            .or_else(|| {
+                self.layer_surface_under(screen, &[Layer::Bottom, Layer::Background])
+                    .map(to_canvas)
+            })
+    }
 
-        // Get the raw position normalized to the output size, giving us a
-        // position in [0..output_geo.size].  Do NOT add output_geo.loc —
-        // we need screen-space coordinates (0-based) so that screen_to_canvas
-        // can correctly convert them to canvas space at any zoom level.
-        let raw = event.position_transformed(output_geo.size);
-        let screen_x = raw.x;
-        let screen_y = raw.y;
+    /// Whether a screen point is on the dock or the minimap.
+    fn over_ui(&self, x: f64, y: f64) -> bool {
+        (self.config.panel.enabled
+            && canvaswm_render::dock::hit(&self.dock_layout(), x, y).is_some())
+            || self.minimap_layout().is_some_and(|l| l.contains(x, y))
+    }
+
+    /// Screen size in logical pixels (the canvas viewport).
+    fn viewport_size(&self) -> smithay::utils::Size<i32, Logical> {
+        (self.viewport.width as i32, self.viewport.height as i32).into()
+    }
+
+    /// Shared pointer-motion path; `pos` is in screen coordinates.
+    fn handle_pointer_moved(&mut self, pos: Point<f64, Logical>, time: u32) {
+        let (screen_x, screen_y) = (pos.x, pos.y);
         let old_cursor = self.cursor_pos;
         self.cursor_pos = Point::from((screen_x, screen_y));
 
-        // If panning (Super+LMB), move the viewport
+        // Dragging on the minimap keeps the camera centred under the pointer.
+        if let Some(layout) = self.minimap_drag {
+            let (cx, cy) = layout.to_canvas(screen_x, screen_y);
+            self.viewport.center_on(cx, cy);
+            return;
+        }
+
+        // Canvas drag-pan: the canvas follows the pointer.
         if self.panning {
             let dx = self.cursor_pos.x - old_cursor.x;
             let dy = self.cursor_pos.y - old_cursor.y;
@@ -443,7 +497,7 @@ impl CanvasWM {
         let (cx, cy) = self.viewport.screen_to_canvas(screen_x, screen_y);
         let canvas_pos: Point<f64, Logical> = Point::from((cx, cy));
 
-        let under = self.surface_under(canvas_pos);
+        let under = self.pointer_target(pos, canvas_pos);
 
         pointer.motion(
             self,
@@ -451,7 +505,7 @@ impl CanvasWM {
             &MotionEvent {
                 location: canvas_pos,
                 serial,
-                time: Event::time_msec(&event),
+                time,
             },
         );
         pointer.frame(self);
@@ -486,22 +540,86 @@ impl CanvasWM {
             return;
         };
         let modifiers = keyboard.modifier_state();
+        let pressed = button_state == ButtonState::Pressed;
+        tracing::trace!(
+            "button {button:#x} pressed={pressed} at {:?}",
+            (self.cursor_pos.x, self.cursor_pos.y)
+        );
 
-        // Super+LMB = pan viewport
-        if button == BTN_LEFT && modifiers.logo {
-            if button_state == ButtonState::Pressed {
-                self.panning = true;
-                self.pan_momentum.stop();
-            } else {
+        // Releasing LMB ends any canvas pan or minimap drag, whichever
+        // modifiers are still held.
+        if button == BTN_LEFT && !pressed {
+            if self.minimap_drag.take().is_some() {
+                return;
+            }
+            if self.panning {
                 self.panning = false;
                 self.pan_momentum.launch();
+                return;
             }
-            return;
         }
 
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };
+
+        if button == BTN_LEFT && pressed && !pointer.is_grabbed() {
+            let (x, y) = (self.cursor_pos.x, self.cursor_pos.y);
+
+            // Dock: click a tile to jump to that window.
+            if self.config.panel.enabled {
+                match canvaswm_render::dock::hit(&self.dock_layout(), x, y) {
+                    Some(canvaswm_render::dock::DockHit::Tile(i)) => {
+                        if let Some(window) = self.dock_windows().get(i).cloned() {
+                            self.focus_and_center(&window);
+                        }
+                        return;
+                    }
+                    Some(_) => return,
+                    None => {}
+                }
+            }
+
+            // Minimap: click or drag to move the camera there.
+            if let Some(layout) = self.minimap_layout().filter(|l| l.contains(x, y)) {
+                let (cx, cy) = layout.to_canvas(x, y);
+                self.pan_momentum.stop();
+                self.viewport.camera_target = None;
+                self.viewport.center_on(cx, cy);
+                self.minimap_drag = Some(layout);
+                return;
+            }
+
+            // Super+LMB anywhere, or LMB on empty canvas = pan the canvas.
+            let (cx, cy) = self.viewport.screen_to_canvas(x, y);
+            let on_window = self.space.element_under((cx, cy)).is_some();
+            let on_layer = self
+                .layer_surface_under(
+                    self.cursor_pos,
+                    &[
+                        smithay::wayland::shell::wlr_layer::Layer::Overlay,
+                        smithay::wayland::shell::wlr_layer::Layer::Top,
+                    ],
+                )
+                .is_some();
+            if modifiers.logo || (!on_window && !on_layer && !modifiers.alt) {
+                self.panning = true;
+                self.pan_momentum.stop();
+                self.viewport.camera_target = None;
+                if !on_window {
+                    // Clicking empty canvas also drops keyboard focus.
+                    for window in self.space.elements() {
+                        window.set_activated(false);
+                        if let Some(toplevel) = window.toplevel() {
+                            toplevel.send_pending_configure();
+                        }
+                    }
+                    keyboard.set_focus(self, Option::<WlSurface>::None, serial);
+                    self.active_focus = false;
+                }
+                return;
+            }
+        }
 
         // Alt+LMB = move window, Alt+RMB = resize window
         // Also: MMB = move window (works in nested compositors where Alt is intercepted)
@@ -575,7 +693,15 @@ impl CanvasWM {
                 .screen_to_canvas(self.cursor_pos.x, self.cursor_pos.y);
             let canvas_pos: Point<f64, Logical> = Point::from((cx, cy));
 
-            if let Some((window, _loc)) = self
+            use smithay::wayland::shell::wlr_layer::{KeyboardInteractivity, Layer};
+            let layer_hit =
+                self.layer_surface_under(self.cursor_pos, &[Layer::Overlay, Layer::Top]);
+            if let Some((surface, _, interactivity)) = layer_hit {
+                // Clicks on bars/launchers don't change window focus.
+                if interactivity != KeyboardInteractivity::None {
+                    keyboard.set_focus(self, Some(surface), serial);
+                }
+            } else if let Some((window, _loc)) = self
                 .space
                 .element_under(canvas_pos)
                 .map(|(w, l)| (w.clone(), l))
@@ -629,24 +755,28 @@ impl CanvasWM {
         };
         let modifiers = keyboard.modifier_state();
 
-        if modifiers.logo {
-            // Super + scroll = zoom at cursor
-            let factor = if vertical_amount < 0.0 {
-                1.05
-            } else {
-                1.0 / 1.05
-            };
-            self.viewport
-                .zoom_at(self.cursor_pos.x, self.cursor_pos.y, factor);
-            return;
-        }
-
-        // Scroll on empty canvas = pan viewport
         let (cx, cy) = self
             .viewport
             .screen_to_canvas(self.cursor_pos.x, self.cursor_pos.y);
         let canvas_pos: Point<f64, Logical> = Point::from((cx, cy));
         let over_window = self.space.element_under(canvas_pos).is_some();
+
+        // Zoom at the cursor: Super/Alt + scroll anywhere, Ctrl + scroll on
+        // empty canvas (over a window Ctrl+scroll belongs to the app).
+        if modifiers.logo || modifiers.alt || (modifiers.ctrl && !over_window) {
+            // Proportional so wheels (15/notch) and touchpads both feel right.
+            let factor = (-vertical_amount * 0.008).exp().clamp(0.7, 1.4);
+            self.pan_momentum.stop();
+            self.viewport.zoom_target = None;
+            self.viewport
+                .zoom_at(self.cursor_pos.x, self.cursor_pos.y, factor);
+            return;
+        }
+
+        // Scroll over the dock/minimap does nothing; on empty canvas it pans.
+        if self.over_ui(self.cursor_pos.x, self.cursor_pos.y) {
+            return;
+        }
 
         if !over_window {
             // Pan the viewport

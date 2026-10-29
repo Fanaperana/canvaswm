@@ -17,10 +17,7 @@ impl XdgDecorationHandler for CanvasWM {
         } else {
             Mode::ClientSide
         };
-        toplevel.with_pending_state(|state| {
-            state.decoration_mode = Some(mode);
-        });
-        toplevel.send_configure();
+        set_decoration_mode(&toplevel, mode);
     }
 
     fn request_mode(
@@ -36,10 +33,7 @@ impl XdgDecorationHandler for CanvasWM {
         } else {
             mode
         };
-        toplevel.with_pending_state(|state| {
-            state.decoration_mode = Some(mode);
-        });
-        toplevel.send_configure();
+        set_decoration_mode(&toplevel, mode);
     }
 
     fn unset_mode(&mut self, toplevel: ToplevelSurface) {
@@ -50,11 +44,23 @@ impl XdgDecorationHandler for CanvasWM {
         } else {
             Mode::ClientSide
         };
-        toplevel.with_pending_state(|state| {
-            state.decoration_mode = Some(mode);
-        });
-        toplevel.send_configure();
+        set_decoration_mode(&toplevel, mode);
     }
 }
 
 delegate_xdg_decoration!(CanvasWM);
+
+/// Update the pending decoration mode, configuring only if the client has
+/// already received its initial configure (sending one earlier is a
+/// protocol violation and would swallow the real initial configure).
+fn set_decoration_mode(
+    toplevel: &ToplevelSurface,
+    mode: smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode,
+) {
+    toplevel.with_pending_state(|state| {
+        state.decoration_mode = Some(mode);
+    });
+    if toplevel.is_initial_configure_sent() {
+        toplevel.send_pending_configure();
+    }
+}

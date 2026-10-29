@@ -1,0 +1,107 @@
+#cloud-config
+# CanvasWM test VM provisioning. @SSH_PUBKEY@ is substituted by setup.sh.
+hostname: canvaswm-vm
+users:
+  - name: canvas
+    uid: "1000"
+    gecos: CanvasWM tester
+    shell: /bin/bash
+    groups: [sudo, video, input, render, audio]
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    lock_passwd: false
+    plain_text_passwd: canvas
+    ssh_authorized_keys:
+      - @SSH_PUBKEY@
+ssh_pwauth: true
+
+package_update: true
+package_upgrade: false
+packages:
+  - xwayland
+  - foot
+  - weston
+  - mesa-utils
+  - libgl1-mesa-dri
+  - libegl1
+  - libegl-mesa0
+  - libgbm1
+  - libinput10
+  - libinput-tools
+  - libseat1
+  - seatd
+  - libxkbcommon0
+  - libwayland-client0
+  - libwayland-server0
+  - libdrm-tests
+  - kmscube
+  - fonts-dejavu
+  - xterm
+  - pciutils
+  - strace
+  - gdb
+
+write_files:
+  - path: /etc/systemd/system/getty@tty1.service.d/autologin.conf
+    content: |
+      [Service]
+      ExecStart=
+      ExecStart=-/sbin/agetty --autologin canvas --noclear %I $TERM
+  - path: /etc/modules-load.d/canvaswm.conf
+    content: |
+      9p
+      9pnet_virtio
+      virtio_gpu
+      virtio_input
+  - path: /etc/netplan/90-canvaswm.yaml
+    permissions: "0600"
+    content: |
+      network:
+        version: 2
+        ethernets:
+          all-en:
+            match: {name: "en*"}
+            dhcp4: true
+            optional: true
+  - path: /etc/systemd/journald.conf.d/canvaswm.conf
+    content: |
+      [Journal]
+      Storage=persistent
+  - path: /home/canvas/.bash_profile
+    owner: canvas:canvas
+    defer: true
+    content: |
+      [ -f ~/.bashrc ] && . ~/.bashrc
+      # Auto-start CanvasWM on tty1 only (not over ssh, not on other VTs).
+      if [ "$(tty)" = /dev/tty1 ] && [ -x /mnt/canvaswm/canvaswm ] \
+         && [ -x /mnt/canvaswm/run-in-guest.sh ] && [ ! -e ~/no-autostart ]; then
+          /mnt/canvaswm/run-in-guest.sh
+      fi
+
+runcmd:
+  - mkdir -p /mnt/canvaswm
+  - grep -q '^canvaswm ' /etc/fstab || echo 'canvaswm /mnt/canvaswm 9p trans=virtio,version=9p2000.L,msize=262144,nofail,rw 0 0' >> /etc/fstab
+  - getent group seat && usermod -aG seat canvas || true
+  # The jammy cloud kernel ships virtio_gpu/9p in linux-modules, but install
+  # -extra for the running kernel too in case something is missing.
+  - DEBIAN_FRONTEND=noninteractive apt-get install -y linux-modules-extra-$(uname -r) || true
+  # Use the logind path for libseat; seatd stays installed but disabled.
+  - systemctl disable --now seatd.service || true
+  # Speed up boot.
+  - systemctl disable --now snapd.service snapd.socket snapd.seeded.service || true
+  - DEBIAN_FRONTEND=noninteractive apt-get purge -y snapd unattended-upgrades || true
+  - systemctl mask systemd-networkd-wait-online.service apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service motd-news.timer man-db.timer fwupd-refresh.timer
+  - sed -i 's/^GRUB_TIMEOUT=.*/GRUB_TIMEOUT=0/' /etc/default/grub /etc/default/grub.d/*.cfg || true
+  - update-grub || true
+  - rm -f /etc/netplan/50-cloud-init.yaml
+  - chown -R canvas:canvas /home/canvas
+  - systemctl daemon-reload
+  # Don't run cloud-init on later boots (no seed attached then; avoids datasource probing).
+  - touch /etc/cloud/cloud-init.disabled
+  - echo CANVASWM_PROVISION_DONE > /dev/ttyS0
+
+power_state:
+  mode: poweroff
+  delay: now
+  message: "CanvasWM VM provisioning finished, powering off"
+  timeout: 60
+  condition: true

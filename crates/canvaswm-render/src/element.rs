@@ -17,6 +17,8 @@ use smithay::{
     utils::{Buffer, Physical, Rectangle, Scale, Transform},
 };
 
+use crate::clip::ClippedSurface;
+
 /// Unified render element for all CanvasWM visual layers.
 ///
 /// We implement `Element` and `RenderElement<GlesRenderer>` manually because
@@ -25,119 +27,65 @@ use smithay::{
 pub enum CanvasRenderElement {
     /// Window surface scaled by the viewport zoom factor.
     Rescaled(RescaleRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>),
-    /// Unscaled surface (e.g. layer-shell surfaces fixed to screen edges).
+    /// Zoomed window surface drawn with rounded corners.
+    Clipped(ClippedSurface),
+    /// Unscaled surface (layer-shell surfaces, client cursors).
     Surface(WaylandSurfaceRenderElement<GlesRenderer>),
     /// Small solid-colour quads (dot grid, minimap rectangles).
     SolidColor(SolidColorRenderElement),
-    /// GLSL pixel shader quads (background, decorations, corner clips).
+    /// GLSL pixel shader quads (background, decorations, dock).
     Shader(PixelShaderElement),
-    /// CPU-side image buffer (wallpaper).
+    /// CPU-side image buffers (wallpaper, cursor, text).
     MemoryBuf(MemoryRenderBufferRenderElement<GlesRenderer>),
 }
 
-// ---------------------------------------------------------------------------
-// Element trait — delegates to inner variant
-// ---------------------------------------------------------------------------
+/// Forward a call to whichever variant is active.
+macro_rules! dispatch {
+    ($self:expr, $e:ident => $body:expr) => {
+        match $self {
+            Self::Rescaled($e) => $body,
+            Self::Clipped($e) => $body,
+            Self::Surface($e) => $body,
+            Self::SolidColor($e) => $body,
+            Self::Shader($e) => $body,
+            Self::MemoryBuf($e) => $body,
+        }
+    };
+}
 
 impl Element for CanvasRenderElement {
     fn id(&self) -> &Id {
-        match self {
-            Self::Rescaled(e) => e.id(),
-            Self::Surface(e) => e.id(),
-            Self::SolidColor(e) => e.id(),
-            Self::Shader(e) => e.id(),
-            Self::MemoryBuf(e) => e.id(),
-        }
+        dispatch!(self, e => e.id())
     }
-
     fn current_commit(&self) -> CommitCounter {
-        match self {
-            Self::Rescaled(e) => e.current_commit(),
-            Self::Surface(e) => e.current_commit(),
-            Self::SolidColor(e) => e.current_commit(),
-            Self::Shader(e) => e.current_commit(),
-            Self::MemoryBuf(e) => e.current_commit(),
-        }
+        dispatch!(self, e => e.current_commit())
     }
-
     fn src(&self) -> Rectangle<f64, Buffer> {
-        match self {
-            Self::Rescaled(e) => e.src(),
-            Self::Surface(e) => e.src(),
-            Self::SolidColor(e) => e.src(),
-            Self::Shader(e) => e.src(),
-            Self::MemoryBuf(e) => e.src(),
-        }
+        dispatch!(self, e => e.src())
     }
-
     fn geometry(&self, scale: Scale<f64>) -> Rectangle<i32, Physical> {
-        match self {
-            Self::Rescaled(e) => e.geometry(scale),
-            Self::Surface(e) => e.geometry(scale),
-            Self::SolidColor(e) => e.geometry(scale),
-            Self::Shader(e) => e.geometry(scale),
-            Self::MemoryBuf(e) => e.geometry(scale),
-        }
+        dispatch!(self, e => e.geometry(scale))
     }
-
     fn transform(&self) -> Transform {
-        match self {
-            Self::Rescaled(e) => e.transform(),
-            Self::Surface(e) => e.transform(),
-            Self::SolidColor(e) => e.transform(),
-            Self::Shader(e) => e.transform(),
-            Self::MemoryBuf(e) => e.transform(),
-        }
+        dispatch!(self, e => e.transform())
     }
-
     fn damage_since(
         &self,
         scale: Scale<f64>,
         commit: Option<CommitCounter>,
     ) -> DamageSet<i32, Physical> {
-        match self {
-            Self::Rescaled(e) => e.damage_since(scale, commit),
-            Self::Surface(e) => e.damage_since(scale, commit),
-            Self::SolidColor(e) => e.damage_since(scale, commit),
-            Self::Shader(e) => e.damage_since(scale, commit),
-            Self::MemoryBuf(e) => e.damage_since(scale, commit),
-        }
+        dispatch!(self, e => e.damage_since(scale, commit))
     }
-
     fn opaque_regions(&self, scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
-        match self {
-            Self::Rescaled(e) => e.opaque_regions(scale),
-            Self::Surface(e) => e.opaque_regions(scale),
-            Self::SolidColor(e) => e.opaque_regions(scale),
-            Self::Shader(e) => e.opaque_regions(scale),
-            Self::MemoryBuf(e) => e.opaque_regions(scale),
-        }
+        dispatch!(self, e => e.opaque_regions(scale))
     }
-
     fn alpha(&self) -> f32 {
-        match self {
-            Self::Rescaled(e) => e.alpha(),
-            Self::Surface(e) => e.alpha(),
-            Self::SolidColor(e) => e.alpha(),
-            Self::Shader(e) => e.alpha(),
-            Self::MemoryBuf(e) => e.alpha(),
-        }
+        dispatch!(self, e => e.alpha())
     }
-
     fn kind(&self) -> Kind {
-        match self {
-            Self::Rescaled(e) => e.kind(),
-            Self::Surface(e) => e.kind(),
-            Self::SolidColor(e) => e.kind(),
-            Self::Shader(e) => e.kind(),
-            Self::MemoryBuf(e) => e.kind(),
-        }
+        dispatch!(self, e => e.kind())
     }
 }
-
-// ---------------------------------------------------------------------------
-// RenderElement<GlesRenderer> — delegates draw calls
-// ---------------------------------------------------------------------------
 
 impl RenderElement<GlesRenderer> for CanvasRenderElement {
     fn draw(
@@ -148,39 +96,11 @@ impl RenderElement<GlesRenderer> for CanvasRenderElement {
         damage: &[Rectangle<i32, Physical>],
         opaque_regions: &[Rectangle<i32, Physical>],
     ) -> Result<(), GlesError> {
-        match self {
-            Self::Rescaled(e) => e.draw(frame, src, dst, damage, opaque_regions),
-            Self::Surface(e) => {
-                RenderElement::<GlesRenderer>::draw(e, frame, src, dst, damage, opaque_regions)
-            }
-            Self::SolidColor(e) => {
-                RenderElement::<GlesRenderer>::draw(e, frame, src, dst, damage, opaque_regions)
-            }
-            Self::Shader(e) => {
-                RenderElement::<GlesRenderer>::draw(e, frame, src, dst, damage, opaque_regions)
-            }
-            Self::MemoryBuf(e) => {
-                RenderElement::<GlesRenderer>::draw(e, frame, src, dst, damage, opaque_regions)
-            }
-        }
+        dispatch!(self, e => RenderElement::<GlesRenderer>::draw(e, frame, src, dst, damage, opaque_regions))
     }
 
     fn underlying_storage(&self, renderer: &mut GlesRenderer) -> Option<UnderlyingStorage<'_>> {
-        match self {
-            Self::Rescaled(e) => e.underlying_storage(renderer),
-            Self::Surface(e) => {
-                RenderElement::<GlesRenderer>::underlying_storage(e, renderer)
-            }
-            Self::SolidColor(e) => {
-                RenderElement::<GlesRenderer>::underlying_storage(e, renderer)
-            }
-            Self::Shader(e) => {
-                RenderElement::<GlesRenderer>::underlying_storage(e, renderer)
-            }
-            Self::MemoryBuf(e) => {
-                RenderElement::<GlesRenderer>::underlying_storage(e, renderer)
-            }
-        }
+        dispatch!(self, e => RenderElement::<GlesRenderer>::underlying_storage(e, renderer))
     }
 }
 
@@ -191,6 +111,12 @@ impl RenderElement<GlesRenderer> for CanvasRenderElement {
 impl From<RescaleRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>> for CanvasRenderElement {
     fn from(e: RescaleRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>) -> Self {
         Self::Rescaled(e)
+    }
+}
+
+impl From<ClippedSurface> for CanvasRenderElement {
+    fn from(e: ClippedSurface) -> Self {
+        Self::Clipped(e)
     }
 }
 

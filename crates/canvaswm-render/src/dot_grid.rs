@@ -1,6 +1,6 @@
 use canvaswm_canvas::Viewport;
 use smithay::{
-    backend::renderer::element::{solid::SolidColorRenderElement, Id, Kind},
+    backend::renderer::element::{solid::SolidColorRenderElement, Kind},
     utils::{Physical, Point, Rectangle, Size},
 };
 
@@ -74,13 +74,7 @@ pub fn dot_grid_elements(
 
             let geo: Rectangle<i32, Physical> = Rectangle::new(Point::from((ix, iy)), dot_geo_size);
 
-            elements.push(SolidColorRenderElement::new(
-                Id::new(),
-                geo,
-                0usize,
-                color,
-                Kind::Unspecified,
-            ));
+            elements.push(crate::stable::solid(crate::stable_key!(gx, gy), geo, color, Kind::Unspecified));
         }
     }
 

@@ -45,6 +45,8 @@ pub enum Action {
     LockScreen,
     /// Send focused window to adjacent output.
     SendToOutput(Direction),
+    /// Switch to virtual terminal N (Ctrl+Alt+F<N>, DRM backend only).
+    ChangeVt(i32),
 }
 
 /// Cardinal + diagonal directions for navigation.

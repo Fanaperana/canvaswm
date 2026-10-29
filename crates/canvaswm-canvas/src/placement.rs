@@ -1,6 +1,10 @@
 /// Rectangle: (x, y, w, h)
 type Rect = (f64, f64, f64, f64);
 
+/// Weight of vertical distance when picking a free spot (>1 favours
+/// placing new windows beside existing ones rather than above/below).
+const VERTICAL_COST: f64 = 1.8;
+
 /// Check if two rectangles overlap (with optional gap).
 fn rects_overlap(a: Rect, b: Rect, gap: f64) -> bool {
     let (ax, ay, aw, ah) = a;
@@ -65,7 +69,8 @@ pub fn find_free_position(
             continue;
         }
         let dx = px - ideal_x;
-        let dy = py - ideal_y;
+        // Screens are wider than tall: prefer growing sideways.
+        let dy = (py - ideal_y) * VERTICAL_COST;
         let dist2 = dx * dx + dy * dy;
         if best.is_none() || dist2 < best.unwrap().2 {
             best = Some((px, py, dist2));

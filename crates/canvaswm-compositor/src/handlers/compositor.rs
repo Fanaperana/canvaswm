@@ -43,16 +43,19 @@ impl CompositorHandler for CanvasWM {
             while let Some(parent) = get_parent(&root) {
                 root = parent;
             }
-            if let Some(window) = self
+            let window = self
                 .space
                 .elements()
                 .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
-            {
+                .cloned();
+            if let Some(window) = window {
                 window.on_commit();
+                self.place_new_window(&window);
             }
         }
 
-        xdg_shell::handle_commit(&mut self.popups, &self.space, surface);
+        xdg_shell::handle_commit(self, surface);
+        super::layer_shell::handle_commit(self, surface);
         resize_grab::handle_commit(&mut self.space, surface);
     }
 }
